@@ -1,8 +1,26 @@
-{{- if and (not .Values.cassandra.existingSecret) (eq .Values.cassandra.contactPoints "") }}
+{{- $replicas := int .Values.replicaCount }}
+{{- if lt $replicas 0 }}
+{{- fail "replicaCount must be >= 0" }}
+{{- end }}
+{{- if gt $replicas 1 }}
+{{- fail "replicaCount > 1 is not supported yet: multiple Central replicas require JGroups cluster configuration" }}
+{{- end }}
+{{- $contactPoints := (.Values.cassandra.contactPoints | default "" | toString | trim) }}
+{{- $encryptionKey := (.Values.cassandra.symmetricEncryptionKey | default "" | toString | trim) }}
+{{- if and (not .Values.cassandra.existingSecret) (eq $contactPoints "") }}
 {{- fail "Set cassandra.contactPoints or cassandra.existingSecret" }}
 {{- end }}
-{{- if and (not .Values.cassandra.existingSecret) (eq .Values.cassandra.symmetricEncryptionKey "") }}
+{{- if and (not .Values.cassandra.existingSecret) (eq $encryptionKey "") }}
 {{- fail "Set cassandra.symmetricEncryptionKey (32-char hex) or cassandra.existingSecret" }}
+{{- end }}
+{{- if and (not .Values.cassandra.existingSecret) (not (regexMatch "^[0-9a-fA-F]{32}$" $encryptionKey)) }}
+{{- fail "cassandra.symmetricEncryptionKey must be a 32-character hex string" }}
+{{- end }}
+{{- if .Values.adminDefault.enabled }}
+{{- $adminJson := include "glowroot-central.adminDefaultJson" . }}
+{{- if eq $adminJson "" }}
+{{- fail "Set adminDefault.json when adminDefault.enabled is true" }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -11,7 +29,7 @@ metadata:
   labels:
     {{- include "glowroot-central.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       {{- include "glowroot-central.selectorLabels" . | nindent 6 }}
@@ -19,9 +37,17 @@ spec:
     metadata:
       labels:
         {{- include "glowroot-central.selectorLabels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
+      {{- if or (not .Values.cassandra.existingSecret) .Values.adminDefault.enabled .Values.podAnnotations }}
       annotations:
+        {{- if not .Values.cassandra.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.adminDefault.enabled }}
+        checksum/admin-default: {{ include (print $.Template.BasePath "/admin-default-secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
@@ -29,12 +55,16 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "glowroot-central.serviceAccountName" . }}
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: glowroot-central
+          {{- with .Values.securityContext }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
@@ -74,33 +104,52 @@ spec:
                   name: {{ include "glowroot-central.secretName" . }}
                   key: localDatacenter
                   optional: true
+            - name: CASSANDRA_CONSISTENCY_LEVEL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "glowroot-central.secretName" . }}
+                  key: consistencyLevel
+                  optional: true
             - name: CASSANDRA_SYMMETRIC_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "glowroot-central.secretName" . }}
                   key: symmetricEncryptionKey
-            {{- if .Values.ui.contextPath }}
+                  optional: true
+            {{- $contextPathPrefix := include "glowroot-central.contextPathPrefix" . }}
+            {{- if $contextPathPrefix }}
             - name: UI_CONTEXT_PATH
-              value: {{ .Values.ui.contextPath | quote }}
+              value: {{ $contextPathPrefix | quote }}
             {{- end }}
-          {{- with .Values.livenessProbe }}
-          livenessProbe:
+            {{- if .Values.glowrootOpts }}
+            - name: GLOWROOT_OPTS
+              value: {{ .Values.glowrootOpts | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.startupProbe }}
+          startupProbe:
+            {{- include "glowroot-central.renderProbe" (dict "probe" .Values.startupProbe "context" .) | nindent 12 }}
           {{- end }}
-          {{- with .Values.readinessProbe }}
+          {{- if .Values.livenessProbe }}
+          livenessProbe:
+            {{- include "glowroot-central.renderProbe" (dict "probe" .Values.livenessProbe "context" .) | nindent 12 }}
+          {{- end }}
+          {{- if .Values.readinessProbe }}
           readinessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- include "glowroot-central.renderProbe" (dict "probe" .Values.readinessProbe "context" .) | nindent 12 }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if and .Values.adminDefault.enabled .Values.adminDefault.json }}
+          {{- if .Values.adminDefault.enabled }}
           volumeMounts:
             - name: admin-default
               mountPath: /usr/share/glowroot-central/admin-default.json
               subPath: admin-default.json
               readOnly: true
           {{- end }}
-      {{- if and .Values.adminDefault.enabled .Values.adminDefault.json }}
+      {{- if .Values.adminDefault.enabled }}
       volumes:
         - name: admin-default
           secret:

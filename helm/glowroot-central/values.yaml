@@ -2,11 +2,13 @@
 # Central requires Cassandra. Point contactPoints at an existing cluster
 # (in-cluster or external). This chart does not deploy Cassandra.
 
+# Single replica only for now (clustering multiple Central nodes requires JGroups config).
 replicaCount: 1
 
 image:
   repository: glowroot/glowroot-central
-  tag: "0.14.8"
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -15,14 +17,18 @@ fullnameOverride: ""
 
 serviceAccount:
   create: false
+  annotations: {}
   name: ""
 
 podAnnotations: {}
-podSecurityContext:
-  fsGroup: 0
+# Image defaults to USER glowroot:root with group-root write permissions
+# (compatible with both standard Kubernetes and OpenShift restricted-v2 SCC).
+podSecurityContext: {}
 securityContext:
-  runAsUser: 999
-  runAsGroup: 0
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
 
 service:
   ui:
@@ -57,35 +63,50 @@ cassandra:
   password: ""
   keyspace: ""
   localDatacenter: ""
+  consistencyLevel: ""
   # 32-char hex; REQUIRED for encrypting LDAP/SMTP passwords in admin config
   symmetricEncryptionKey: ""
   # Optional: existing Secret with keys contactPoints, username, password,
-  # keyspace, localDatacenter, symmetricEncryptionKey (overrides plain values when set)
+  # keyspace, localDatacenter, consistencyLevel, symmetricEncryptionKey
+  # (overrides plain values when set)
   existingSecret: ""
+
+# JVM flags passed to java via GLOWROOT_OPTS (e.g. "-Xms1g -Xmx2g")
+glowrootOpts: ""
+
+# Additional container environment variables (e.g. CENTRAL_THREAD_POOL_MAX_SIZE)
+extraEnv: []
 
 ui:
   contextPath: ""
 
 # Optional admin-default.json (applied only on first Central bootstrap when
-# central_config is empty). Plain "password" fields are accepted for ldap/smtp
-# and converted to encryptedPassword (#729).
+# central_config is empty). Plain "password" fields in ldap/smtp/httpProxy
+# are converted to encryptedPassword on Glowroot Central 0.14.9+ (#729);
+# on 0.14.8, pre-encrypt into "encryptedPassword" via `encrypt-password`.
 adminDefault:
   enabled: false
-  # Raw JSON string, or leave empty and set inline below via values file.
-  json: ""
+  # Raw JSON object string, or an inline YAML map rendered to JSON.
+  json: null
+
+startupProbe:
+  httpGet:
+    path: /liveness
+    port: ui
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  failureThreshold: 30
 
 livenessProbe:
   httpGet:
-    path: /
+    path: /liveness
     port: ui
-  initialDelaySeconds: 120
   periodSeconds: 20
-  failureThreshold: 10
+  failureThreshold: 3
 
 readinessProbe:
   httpGet:
-    path: /
+    path: /readiness
     port: ui
-  initialDelaySeconds: 30
   periodSeconds: 10
-  failureThreshold: 6
+  failureThreshold: 3

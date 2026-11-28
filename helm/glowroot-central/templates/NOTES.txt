@@ -1,9 +1,9 @@
 1. UI Service: {{ include "glowroot-central.fullname" . }}:{{ .Values.service.ui.port }}
-2. Agent collector Service: {{ include "glowroot-central.fullname" . }}-collector:{{ .Values.service.collector.port }}
+2. Agent collector Service: {{ include "glowroot-central.collectorServiceName" . }}:{{ .Values.service.collector.port }}
 
 Point each agent at the collector Service DNS (gRPC), not the UI port:
 
-  collector.address=http://{{ include "glowroot-central.fullname" . }}-collector.{{ .Release.Namespace }}.svc:{{ .Values.service.collector.port }}
+  collector.address=http://{{ include "glowroot-central.collectorServiceName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.collector.port }}
 
 Ops guide: https://github.com/glowroot/glowroot/wiki/Kubernetes
 

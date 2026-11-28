@@ -17,6 +17,7 @@ glowroot/
 ├── common2/            Newer shared layer on top of common
 ├── ui/                 AngularJS SPA sources + Grunt build
 ├── webdriver-tests/    Selenium browser tests
+├── helm/               Official Kubernetes Helm chart(s) (glowroot-central)
 ├── docs/               In-repo documentation (this tree)
 ├── build/              Build helpers (licenses, multi-lib tests, …)
 ├── .github/            CI workflows and scripts
@@ -118,6 +119,14 @@ Full UI map: **[ui.md](ui.md)**.
 
 Depends on `glowroot-central` and Selenium. Runs in CI as part of the broader
 test matrix (see `.github/workflows`).
+
+## `helm/`
+
+**Role:** official **Kubernetes Helm** chart(s) (`helm/glowroot-central`) for
+deploying `glowroot-central` against an external Cassandra cluster. Not part of
+the Maven reactor; validated in CI via `helm lint` and `helm template`.
+
+Index: [../helm/README.md](../helm/README.md).
 
 ## `docs/`
 

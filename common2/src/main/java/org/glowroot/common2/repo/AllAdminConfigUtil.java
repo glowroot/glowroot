@@ -58,21 +58,25 @@ public class AllAdminConfigUtil {
             return;
         }
         JsonNode passwordNode = objectNode.remove("password");
-        if (passwordNode == null) {
+        if (passwordNode == null || passwordNode.isNull()) {
             JsonNode encryptedPasswordNode = objectNode.get("encryptedPassword");
-            if (encryptedPasswordNode == null) {
+            if (encryptedPasswordNode == null || encryptedPasswordNode.isNull()) {
                 objectNode.put("encryptedPassword", existingEncryptedPassword);
             }
         } else {
-            objectNode.put("encryptedPassword", Encryption.encrypt(passwordNode.asText(),
-                    lazySecretKey));
+            String password = passwordNode.asText();
+            if (password.isEmpty()) {
+                objectNode.put("encryptedPassword", "");
+            } else {
+                objectNode.put("encryptedPassword", Encryption.encrypt(password, lazySecretKey));
+            }
         }
     }
 
     private static void updateHashedPassword(ObjectNode objectNode)
             throws GeneralSecurityException {
         JsonNode passwordNode = objectNode.remove("password");
-        if (passwordNode == null) {
+        if (passwordNode == null || passwordNode.isNull()) {
             return;
         }
         if (objectNode.path("ldap").asBoolean()) {

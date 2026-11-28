@@ -15,6 +15,105 @@ jobs:
   build:
     uses: ./.github/workflows/reusable-build.yml
 
+  helm:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure Helm is installed
+        run: |
+          if ! command -v helm >/dev/null 2>&1; then
+            helm_ver="v3.17.2"
+            base_url="https://get.helm.sh/helm-${helm_ver}-linux-amd64.tar.gz"
+            helm_sha256=$(curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "${base_url}.sha256sum" | awk '{print $1}')
+            if [[ ! "$helm_sha256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "Failed to resolve Helm SHA-256 checksum" >&2
+              exit 1
+            fi
+            tarball="$RUNNER_TEMP/helm.tar.gz"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$tarball" "$base_url"
+            echo "${helm_sha256}  ${tarball}" | sha256sum -c -
+            tar -xzf "$tarball" -C "$RUNNER_TEMP"
+            sudo install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          fi
+          helm version
+      - name: Lint and validate glowroot-central Helm chart
+        run: |
+          chart="./helm/glowroot-central"
+          key="0123456789abcdef0123456789abcdef"
+
+          cat > "$RUNNER_TEMP/admin-json-string.yaml" <<'EOF'
+          adminDefault:
+            enabled: true
+            json: |
+              {"smtp":{"host":"smtp.example.com"}}
+          EOF
+
+          cat > "$RUNNER_TEMP/admin-yaml-map.yaml" <<'EOF'
+          adminDefault:
+            enabled: true
+            json:
+              smtp:
+                host: smtp.example.com
+          EOF
+
+          cat > "$RUNNER_TEMP/admin-invalid-json.yaml" <<'EOF'
+          adminDefault:
+            enabled: true
+            json: "{invalid"
+          EOF
+
+          cat > "$RUNNER_TEMP/admin-array-json.yaml" <<'EOF'
+          adminDefault:
+            enabled: true
+            json: "[1, 2]"
+          EOF
+
+          helm lint "$chart" \
+            --set cassandra.contactPoints=cassandra.default.svc \
+            --set cassandra.symmetricEncryptionKey="$key"
+
+          # Positive cases (JSON string adminDefault, ServiceAccount, contextPath, Ingress)
+          out=$(helm template glowroot "$chart" \
+            --set cassandra.contactPoints=cassandra.default.svc \
+            --set cassandra.symmetricEncryptionKey="$key" \
+            --set serviceAccount.create=true \
+            --set ui.contextPath=/glowroot \
+            --set ingress.enabled=true \
+            -f "$RUNNER_TEMP/admin-json-string.yaml")
+          grep -q "^kind: ServiceAccount$" <<< "$out"
+          grep -q "path: /glowroot/liveness" <<< "$out"
+          grep -q "path: /glowroot/readiness" <<< "$out"
+          grep -q "appProtocol: grpc" <<< "$out"
+          grep -q '"host":"smtp.example.com"' <<< "$out"
+
+          # Inline YAML map for adminDefault.json and existingSecret mode
+          out_ext=$(helm template glowroot "$chart" \
+            --set cassandra.existingSecret=ext-cassandra \
+            -f "$RUNNER_TEMP/admin-yaml-map.yaml")
+          ! grep -q "name: glowroot-glowroot-central-cassandra$" <<< "$out_ext"
+          grep -q '"host": "smtp.example.com"' <<< "$out_ext"
+
+          # Negative cases that must fail template rendering
+          expect_fail() {
+            local err
+            if err=$(helm template glowroot "$chart" "$@" 2>&1); then
+              echo "Expected helm template to fail for args: $*" >&2
+              exit 1
+            fi
+            if grep -q "failed parsing --set" <<< "$err"; then
+              echo "Unexpected CLI flag parse error for args ($*): $err" >&2
+              exit 1
+            fi
+          }
+          expect_fail
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey=short
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey=null
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey="$key" --set replicaCount=2
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey="$key" --set adminDefault.enabled=true
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey="$key" -f "$RUNNER_TEMP/admin-invalid-json.yaml"
+          expect_fail --set cassandra.contactPoints=cassandra.default.svc --set cassandra.symmetricEncryptionKey="$key" -f "$RUNNER_TEMP/admin-array-json.yaml"
+
 #  checker:
 #    runs-on: ubuntu-26.04
 #    steps:
@@ -90,7 +189,7 @@ jobs:
 #        if: runner.os == 'Linux'
 
   deploy:
-    needs: build
+    needs: [build, helm]
     runs-on: ubuntu-26.04
     env:
       MAVEN_OPTS: >-

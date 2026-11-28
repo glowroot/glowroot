@@ -85,6 +85,10 @@ jobs:
 
           mvn versions:set -DgenerateBackupPoms=false -DnewVersion=$VERSION
 
+          if [[ $VERSION != *-beta* ]]; then
+            sed -ri "s/^appVersion: .*/appVersion: \"$VERSION\"/" helm/glowroot-central/Chart.yaml
+          fi
+
           git commit -a -m "Release version $VERSION"
           git push origin
 

@@ -47,10 +47,61 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 
+{{- define "glowroot-central.collectorServiceName" -}}
+{{- printf "%s-collector" (include "glowroot-central.fullname" . | trunc 53 | trimSuffix "-") -}}
+{{- end }}
+
 {{- define "glowroot-central.secretName" -}}
 {{- if .Values.cassandra.existingSecret }}
 {{- .Values.cassandra.existingSecret }}
 {{- else }}
 {{- printf "%s-cassandra" (include "glowroot-central.fullname" .) }}
 {{- end }}
+{{- end }}
+
+{{- define "glowroot-central.adminDefaultJson" -}}
+{{- $raw := .Values.adminDefault.json -}}
+{{- if not $raw -}}
+{{- "" -}}
+{{- else if kindIs "string" $raw -}}
+{{- $trimmed := trim $raw -}}
+{{- if $trimmed -}}
+{{- $decoded := mustFromJson $trimmed -}}
+{{- if not (kindIs "map" $decoded) -}}
+{{- fail "adminDefault.json must be a JSON object" -}}
+{{- end -}}
+{{- $trimmed -}}
+{{- end -}}
+{{- else if kindIs "map" $raw -}}
+{{- if gt (len $raw) 0 -}}
+{{- toPrettyJson $raw -}}
+{{- end -}}
+{{- else -}}
+{{- fail "adminDefault.json must be a JSON object string or YAML map" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "glowroot-central.contextPathPrefix" -}}
+{{- $cp := trimSuffix "/" (.Values.ui.contextPath | default "") -}}
+{{- if and $cp (not (hasPrefix "/" $cp)) -}}
+{{- printf "/%s" $cp -}}
+{{- else -}}
+{{- $cp -}}
+{{- end -}}
+{{- end }}
+
+{{- define "glowroot-central.renderProbe" -}}
+{{- $probe := deepCopy .probe -}}
+{{- $prefix := include "glowroot-central.contextPathPrefix" .context -}}
+{{- if $prefix -}}
+{{- $httpGet := index $probe "httpGet" -}}
+{{- if and $httpGet (kindIs "map" $httpGet) -}}
+{{- $path := index $httpGet "path" -}}
+{{- if and $path (ne $path $prefix) (not (hasPrefix (printf "%s/" $prefix) $path)) -}}
+{{- $relPath := trimPrefix "/" $path -}}
+{{- $_ := set $httpGet "path" (ternary (printf "%s/%s" $prefix $relPath) $prefix (ne $relPath "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $probe -}}
 {{- end }}

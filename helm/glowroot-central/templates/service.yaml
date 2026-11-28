@@ -21,7 +21,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "glowroot-central.fullname" . }}-collector
+  name: {{ include "glowroot-central.collectorServiceName" . }}
   labels:
     {{- include "glowroot-central.labels" . | nindent 4 }}
   {{- with .Values.service.collector.annotations }}
@@ -35,5 +35,6 @@ spec:
       port: {{ .Values.service.collector.port }}
       targetPort: collector
       protocol: TCP
+      appProtocol: grpc
   selector:
     {{- include "glowroot-central.selectorLabels" . | nindent 4 }}
