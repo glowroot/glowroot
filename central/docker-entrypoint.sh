@@ -32,63 +32,69 @@ file_env 'CASSANDRA_SYMMETRIC_ENCRYPTION_KEY'
 file_env 'JGROUPS_SYM_ENCRYPT_KEYSTORE_PASSWORD'
 file_env 'JGROUPS_SYM_ENCRYPT_KEY_PASSWORD'
 
-if [ "$CASSANDRA_CONTACT_POINTS" ]; then
-  sed -i "s/^cassandra.contactPoints=.*$/cassandra.contactPoints=$CASSANDRA_CONTACT_POINTS/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_USERNAME" ]; then
-  sed -i "s/^cassandra.username=.*$/cassandra.username=$CASSANDRA_USERNAME/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_PASSWORD" ]; then
-  sed -i "s/^cassandra.password=.*$/cassandra.password=$CASSANDRA_PASSWORD/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_KEYSPACE" ]; then
-  sed -i "s/^cassandra.keyspace=.*$/cassandra.keyspace=$CASSANDRA_KEYSPACE/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_LOCALDATACENTER" ]; then
-  sed -i "s/^cassandra.localDatacenter=.*$/cassandra.localDatacenter=$CASSANDRA_LOCALDATACENTER/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_CONSISTENCY_LEVEL" ]; then
-  sed -i "s/^cassandra.consistencyLevel=.*$/cassandra.consistencyLevel=$CASSANDRA_CONSISTENCY_LEVEL/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_SYMMETRIC_ENCRYPTION_KEY" ]; then
-  sed -i "s/^cassandra.symmetricEncryptionKey=.*$/cassandra.symmetricEncryptionKey=$CASSANDRA_SYMMETRIC_ENCRYPTION_KEY/" glowroot-central.properties
-fi
-if [ "$CASSANDRA_CONFIGURATION_FILE" ]; then
-  sed -i "s|^cassandra.configurationFile=.*$|cassandra.configurationFile=$CASSANDRA_CONFIGURATION_FILE|" glowroot-central.properties
-fi
-if [ "$UI_CONTEXT_PATH" ]; then
-  # not using "/" as sed delimiter since it is a common character used in context path
-  sed -i "s|^ui.contextPath=.*$|ui.contextPath=$UI_CONTEXT_PATH|" glowroot-central.properties
-fi
-if [ "$CENTRAL_THREAD_POOL_MAX_SIZE" ]; then
-  sed -i "s|^central.threadPoolMaxSize=.*$|central.threadPoolMaxSize=$CENTRAL_THREAD_POOL_MAX_SIZE|" glowroot-central.properties
-fi
-if [ "$JGROUPS_CONFIGURATION_FILE" ]; then
-  sed -i "s|^jgroups.configurationFile=.*$|jgroups.configurationFile=$JGROUPS_CONFIGURATION_FILE|" glowroot-central.properties
-fi
-if [ "$JGROUPS_LOCAL_ADDRESS" ]; then
-  sed -i "s/^jgroups.localAddress=.*$/jgroups.localAddress=$JGROUPS_LOCAL_ADDRESS/" glowroot-central.properties
-fi
-if [ "$JGROUPS_LOCAL_PORT" ]; then
-  sed -i "s/^jgroups.localPort=.*$/jgroups.localPort=$JGROUPS_LOCAL_PORT/" glowroot-central.properties
-fi
-if [ "$JGROUPS_INITIAL_NODES" ]; then
-  sed -i "s/^jgroups.initialNodes=.*$/jgroups.initialNodes=$JGROUPS_INITIAL_NODES/" glowroot-central.properties
-fi
-if [ "$JGROUPS_SYM_ENCRYPT_ALGORITHM" ]; then
-  sed -i "s|^jgroups.symEncryptAlgorithm=.*$|jgroups.symEncryptAlgorithm=$JGROUPS_SYM_ENCRYPT_ALGORITHM|" glowroot-central.properties
-fi
-if [ "$JGROUPS_SYM_ENCRYPT_KEYSTORE_NAME" ]; then
-  sed -i "s|^jgroups.symEncryptKeystoreName=.*$|jgroups.symEncryptKeystoreName=$JGROUPS_SYM_ENCRYPT_KEYSTORE_NAME|" glowroot-central.properties
-fi
-if [ "$JGROUPS_SYM_ENCRYPT_KEYSTORE_PASSWORD" ]; then
-  sed -i "s/^jgroups.symEncryptKeystorePassword=.*$/jgroups.symEncryptKeystorePassword=$JGROUPS_SYM_ENCRYPT_KEYSTORE_PASSWORD/" glowroot-central.properties
-fi
-if [ "$JGROUPS_SYM_ENCRYPT_KEY_ALIAS" ]; then
-  sed -i "s/^jgroups.symEncryptKeyAlias=.*$/jgroups.symEncryptKeyAlias=$JGROUPS_SYM_ENCRYPT_KEY_ALIAS/" glowroot-central.properties
-fi
-if [ "$JGROUPS_SYM_ENCRYPT_KEY_PASSWORD" ]; then
-  sed -i "s/^jgroups.symEncryptKeyPassword=.*$/jgroups.symEncryptKeyPassword=$JGROUPS_SYM_ENCRYPT_KEY_PASSWORD/" glowroot-central.properties
-fi
+# Update key=value in glowroot-central.properties without sed delimiter/backreference
+# pitfalls (e.g. "/" in CASSANDRA_CONSISTENCY_LEVEL="ONE/ANY" or "/", "&", "\" in passwords),
+# while escaping characters that java.util.Properties.load treats specially.
+update_property() {
+  local key="$1"
+  local val="$2"
+  if [ -z "$val" ]; then
+    return
+  fi
+  local escaped_val=""
+  local i char
+  for (( i = 0; i < ${#val}; i++ )); do
+    char="${val:i:1}"
+    case "$char" in
+      '\') escaped_val+='\\' ;;
+      $'\r') escaped_val+='\r' ;;
+      $'\n') escaped_val+='\n' ;;
+      $'\t') escaped_val+='\t' ;;
+      $'\f') escaped_val+='\f' ;;
+      ' ')
+        if [ "$i" -eq 0 ]; then
+          escaped_val+='\ '
+        else
+          escaped_val+=' '
+        fi
+        ;;
+      *) escaped_val+="$char" ;;
+    esac
+  done
+  local content=""
+  local line
+  local found=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" == "${key}="* ]]; then
+      line="${key}=${escaped_val}"
+      found=1
+    fi
+    content+="${line}"$'\n'
+  done < glowroot-central.properties
+  if [ "$found" -eq 0 ]; then
+    content+="${key}=${escaped_val}"$'\n'
+  fi
+  printf '%s' "$content" > glowroot-central.properties
+}
+
+update_property 'cassandra.contactPoints' "${CASSANDRA_CONTACT_POINTS:-}"
+update_property 'cassandra.username' "${CASSANDRA_USERNAME:-}"
+update_property 'cassandra.password' "${CASSANDRA_PASSWORD:-}"
+update_property 'cassandra.keyspace' "${CASSANDRA_KEYSPACE:-}"
+update_property 'cassandra.localDatacenter' "${CASSANDRA_LOCALDATACENTER:-}"
+update_property 'cassandra.consistencyLevel' "${CASSANDRA_CONSISTENCY_LEVEL:-}"
+update_property 'cassandra.symmetricEncryptionKey' "${CASSANDRA_SYMMETRIC_ENCRYPTION_KEY:-}"
+update_property 'cassandra.configurationFile' "${CASSANDRA_CONFIGURATION_FILE:-}"
+update_property 'ui.contextPath' "${UI_CONTEXT_PATH:-}"
+update_property 'central.threadPoolMaxSize' "${CENTRAL_THREAD_POOL_MAX_SIZE:-}"
+update_property 'jgroups.configurationFile' "${JGROUPS_CONFIGURATION_FILE:-}"
+update_property 'jgroups.localAddress' "${JGROUPS_LOCAL_ADDRESS:-}"
+update_property 'jgroups.localPort' "${JGROUPS_LOCAL_PORT:-}"
+update_property 'jgroups.initialNodes' "${JGROUPS_INITIAL_NODES:-}"
+update_property 'jgroups.symEncryptAlgorithm' "${JGROUPS_SYM_ENCRYPT_ALGORITHM:-}"
+update_property 'jgroups.symEncryptKeystoreName' "${JGROUPS_SYM_ENCRYPT_KEYSTORE_NAME:-}"
+update_property 'jgroups.symEncryptKeystorePassword' "${JGROUPS_SYM_ENCRYPT_KEYSTORE_PASSWORD:-}"
+update_property 'jgroups.symEncryptKeyAlias' "${JGROUPS_SYM_ENCRYPT_KEY_ALIAS:-}"
+update_property 'jgroups.symEncryptKeyPassword' "${JGROUPS_SYM_ENCRYPT_KEY_PASSWORD:-}"
 
 exec "$@"

@@ -583,7 +583,8 @@ public class CentralModule {
         }
     }
 
-    private static CentralConfiguration getCentralConfiguration(File confDir) throws IOException {
+    @VisibleForTesting
+    static CentralConfiguration getCentralConfiguration(File confDir) throws IOException {
         Map<String, String> properties = getPropertiesFromConfigFile(confDir);
         properties = overlayAnySystemProperties(properties);
         ImmutableCentralConfiguration.Builder builder = ImmutableCentralConfiguration.builder();
