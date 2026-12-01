@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import org.junit.jupiter.api.BeforeAll;
 import org.junitpioneer.jupiter.RetryingTest;
 import org.openqa.selenium.By;
+import org.openqa.selenium.StaleElementReferenceException;
 
 import org.glowroot.tests.jvm.JvmSidebar;
 
@@ -32,6 +33,7 @@ import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.openqa.selenium.By.cssSelector;
 import static org.openqa.selenium.By.id;
 import static org.openqa.selenium.By.xpath;
 
@@ -92,11 +94,21 @@ public class ModernBasicSmokeIT extends WebDriverIT {
     }
 
     private void waitUntilMainNotOnlyLoading() {
+        // React pages use PageSpinner (SVG .animate-spin), not the classic "Loading..." text.
+        // Layout shell text is present during load, so require the spinner to be gone.
         Stopwatch stopwatch = Stopwatch.createStarted();
         while (stopwatch.elapsed(TimeUnit.SECONDS) < 30) {
-            String mainText = driver.findElement(By.tagName("main")).getText().trim();
-            if (!mainText.equals("Loading...") && !mainText.isEmpty()) {
-                return;
+            try {
+                boolean spinnerVisible =
+                        !driver.findElements(cssSelector("main svg.animate-spin")).isEmpty();
+                if (!spinnerVisible) {
+                    String mainText = driver.findElement(By.tagName("main")).getText().trim();
+                    if (!mainText.isEmpty() && !mainText.equals("Loading...")) {
+                        return;
+                    }
+                }
+            } catch (StaleElementReferenceException e) {
+                // DOM updated mid-read; retry.
             }
             try {
                 MILLISECONDS.sleep(50);
@@ -105,7 +117,7 @@ public class ModernBasicSmokeIT extends WebDriverIT {
                 throw new AssertionError(e);
             }
         }
-        throw new AssertionError("main still Loading... after 30s");
+        throw new AssertionError("main still showing PageSpinner / Loading... after 30s");
     }
 
     @RetryingTest(maxAttempts = 3)
