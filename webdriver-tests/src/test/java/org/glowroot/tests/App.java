@@ -1,5 +1,5 @@
 /*
- * Copyright 2013-2017 the original author or authors.
+ * Copyright 2013-2026 the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,19 +26,29 @@ class App {
     private final WebDriver driver;
     private final String baseUrl;
     private final String queryString;
+    private final boolean modern;
 
     App(WebDriver driver, String baseUrl) throws UnknownHostException {
+        this(driver, baseUrl, WebDriverSetup.useModern);
+    }
+
+    App(WebDriver driver, String baseUrl, boolean modern) throws UnknownHostException {
         this.driver = driver;
         this.baseUrl = baseUrl;
+        this.modern = modern;
         if (WebDriverSetup.useCentral) {
             this.queryString = "?agent-id=" + InetAddress.getLocalHost().getHostName();
         } else {
             this.queryString = "";
         }
-
     }
 
     void open() throws IOException {
+        if (modern) {
+            // React UI has no classic hash router; land on the default transaction page.
+            open("/transaction/average");
+            return;
+        }
         driver.get(baseUrl);
         if (WebDriverSetup.useCentral) {
             // this will add the agent-id query string
@@ -51,6 +61,9 @@ class App {
     }
 
     String getBaseUrl() {
+        if (modern) {
+            return baseUrl + "/modern";
+        }
         if (driver.getCurrentUrl().contains("/#!/")) {
             return baseUrl + "/#!";
         } else {
