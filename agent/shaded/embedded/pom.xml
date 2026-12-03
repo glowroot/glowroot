@@ -61,8 +61,6 @@
                 the glowroot-ui to not work -->
               <include>org.glowroot:glowroot-agent-api</include>
               <include>com.googlecode.owasp-java-html-sanitizer:owasp-java-html-sanitizer</include>
-              <include>com.googlecode.owasp-java-html-sanitizer:java8-shim</include>
-              <include>com.googlecode.owasp-java-html-sanitizer:java10-shim</include>
               <include>com.h2database:h2</include>
               <include>com.ning:compress-lzf</include>
               <include>com.sun.mail:mailapi</include>
@@ -84,20 +82,7 @@
               <excludes>
                 <exclude>META-INF/MANIFEST.MF</exclude>
                 <exclude>module-info.class</exclude>
-              </excludes>
-            </filter>
-            <filter>
-              <artifact>com.googlecode.owasp-java-html-sanitizer:java8-shim</artifact>
-              <excludes>
-                <exclude>META-INF/MANIFEST.MF</exclude>
-                <exclude>module-info.class</exclude>
-              </excludes>
-            </filter>
-            <filter>
-              <artifact>com.googlecode.owasp-java-html-sanitizer:java10-shim</artifact>
-              <excludes>
-                <exclude>META-INF/MANIFEST.MF</exclude>
-                <exclude>module-info.class</exclude>
+                <exclude>META-INF/versions/9/module-info.class</exclude>
               </excludes>
             </filter>
             <filter>
