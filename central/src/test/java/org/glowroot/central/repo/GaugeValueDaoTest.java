@@ -16,17 +16,21 @@
 package org.glowroot.central.repo;
 
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
@@ -438,6 +442,102 @@ public class GaugeValueDaoTest {
                 .get(2, TimeUnit.SECONDS);
         assertThat(findStatements(captureCollectorWriteStatements(ctx.session), ctx,
                 "insert into gauge_name ")).hasSize(8);
+    }
+
+    @Test
+    public void rollupBoundsPerGaugeConcurrencyToFour() throws Exception {
+        assertThat(GaugeValueDaoImpl.MAX_CONCURRENT_GAUGE_ROLLUPS).isEqualTo(4);
+
+        UUID uuid1 = Uuids.timeBased();
+        long t1 = 60_000L;
+        Set<String> gaugeNames = new LinkedHashSet<>();
+        for (int i = 0; i < 10; i++) {
+            gaugeNames.add("gauge" + i);
+        }
+
+        TestContext ctx = createContext(
+                "gauge_needs_rollup_1",
+                List.of(mockNeedsRollupRow(t1, uuid1, gaugeNames)));
+
+        AtomicInteger inFlightGauges = new AtomicInteger();
+        AtomicInteger maxInFlightGauges = new AtomicInteger();
+        AtomicInteger totalGaugeReads = new AtomicInteger();
+        Queue<CompletableFuture<AsyncResultSet>> pendingReads = new ArrayDeque<>();
+
+        when(ctx.session.readAsyncWarnIfNoRows(any(BoundStatement.class),
+                eq(CassandraProfile.rollup), anyString(), eq("agent1"), anyString(),
+                anyLong(), anyLong(), eq(1)))
+                .thenAnswer(invocation -> {
+                    int active = inFlightGauges.incrementAndGet();
+                    maxInFlightGauges.accumulateAndGet(active, Math::max);
+                    totalGaugeReads.incrementAndGet();
+                    CompletableFuture<AsyncResultSet> pending = new CompletableFuture<>();
+                    pendingReads.add(pending);
+                    return pending;
+                });
+
+        CompletableFuture<?> rollupFuture = ctx.dao.rollup("agent1").toCompletableFuture();
+        assertThat(pendingReads).hasSize(4);
+        assertThat(inFlightGauges.get()).isEqualTo(4);
+
+        while (!pendingReads.isEmpty()) {
+            CompletableFuture<AsyncResultSet> next = pendingReads.poll();
+            inFlightGauges.decrementAndGet();
+            next.complete(resultSet(List.of(mockGaugeRow(10.0, 1L))));
+        }
+
+        rollupFuture.get(2, TimeUnit.SECONDS);
+        assertThat(totalGaugeReads.get()).isEqualTo(10);
+        assertThat(maxInFlightGauges.get()).isEqualTo(4);
+        assertThat(findStatements(captureWriteStatements(ctx.session), ctx,
+                "insert into gauge_value_rollup_1 ")).hasSize(10);
+    }
+
+    @Test
+    public void rollupFromChildrenBoundsPerGaugeConcurrencyToFour() throws Exception {
+        UUID uuid1 = Uuids.timeBased();
+        long t1 = 60_000L;
+        Set<String> gaugeNames = new LinkedHashSet<>();
+        for (int i = 0; i < 10; i++) {
+            gaugeNames.add("gauge" + i);
+        }
+
+        TestContext ctx = createContext(
+                "gauge_needs_rollup_from_child",
+                List.of(mockNeedsRollupFromChildRow(t1, uuid1, "parent::child1", gaugeNames)));
+
+        AtomicInteger inFlightGauges = new AtomicInteger();
+        AtomicInteger maxInFlightGauges = new AtomicInteger();
+        AtomicInteger totalGaugeReads = new AtomicInteger();
+        Queue<CompletableFuture<AsyncResultSet>> pendingReads = new ArrayDeque<>();
+
+        when(ctx.session.readAsyncWarnIfNoRows(any(BoundStatement.class),
+                eq(CassandraProfile.rollup), anyString(), eq("parent::child1"), anyString(),
+                anyLong(), eq(1)))
+                .thenAnswer(invocation -> {
+                    int active = inFlightGauges.incrementAndGet();
+                    maxInFlightGauges.accumulateAndGet(active, Math::max);
+                    totalGaugeReads.incrementAndGet();
+                    CompletableFuture<AsyncResultSet> pending = new CompletableFuture<>();
+                    pendingReads.add(pending);
+                    return pending;
+                });
+
+        CompletableFuture<?> rollupFuture = ctx.dao.rollup("parent::").toCompletableFuture();
+        assertThat(pendingReads).hasSize(4);
+        assertThat(inFlightGauges.get()).isEqualTo(4);
+
+        while (!pendingReads.isEmpty()) {
+            CompletableFuture<AsyncResultSet> next = pendingReads.poll();
+            inFlightGauges.decrementAndGet();
+            next.complete(resultSet(List.of(mockGaugeRow(10.0, 1L))));
+        }
+
+        rollupFuture.get(2, TimeUnit.SECONDS);
+        assertThat(totalGaugeReads.get()).isEqualTo(10);
+        assertThat(maxInFlightGauges.get()).isEqualTo(4);
+        assertThat(findStatements(captureWriteStatements(ctx.session), ctx,
+                "insert into gauge_value_rollup_1 ")).hasSize(10);
     }
 
     private static TestContext createContext(String needsRollupTableFragment,

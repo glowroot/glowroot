@@ -20,6 +20,7 @@ import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.uuid.Uuids;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.*;
 import com.google.common.primitives.Ints;
 import com.spotify.futures.CompletableFutures;
@@ -61,6 +62,9 @@ import static java.util.concurrent.TimeUnit.*;
 public class GaugeValueDaoImpl implements GaugeValueDao {
 
     private static final Logger logger = LoggerFactory.getLogger(GaugeValueDaoImpl.class);
+
+    @VisibleForTesting
+    static final int MAX_CONCURRENT_GAUGE_ROLLUPS = 4;
 
     private final Session session;
     private final ConfigRepositoryImpl configRepository;
@@ -425,16 +429,12 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
                     long captureTime = needsRollupFromChildren.getCaptureTime();
                     int adjustedTTL = Common.getAdjustedTTL(ttl, captureTime, clock);
 
-                    List<CompletableFuture<?>> futures = new ArrayList<>();
-                    for (Map.Entry<String, Collection<String>> entry : needsRollupFromChildren.getKeys()
-                            .asMap()
-                            .entrySet()) {
-                        String gaugeName = entry.getKey();
-                        Collection<String> childAgentRollupIds = entry.getValue();
-                        futures.add(rollupOneFromChildren(rollupLevel, agentRollupId, gaugeName,
-                                childAgentRollupIds, captureTime, adjustedTTL, profile));
-                    }
-                    return CompletableFutures.allAsList(futures).thenCompose(ignored -> {
+                    return MoreFutures.runWithBoundedConcurrency(
+                            needsRollupFromChildren.getKeys().asMap().entrySet(),
+                            MAX_CONCURRENT_GAUGE_ROLLUPS,
+                            entry -> rollupOneFromChildren(rollupLevel, agentRollupId, entry.getKey(),
+                                    entry.getValue(), captureTime, adjustedTTL, profile))
+                            .thenCompose(ignored -> {
                         int needsRollupAdjustedTTL =
                                 Common.getNeedsRollupAdjustedTTL(adjustedTTL, rollupConfigs);
 
@@ -496,12 +496,7 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
                     long from = captureTime - rollupIntervalMillis;
                     int adjustedTTL = Common.getAdjustedTTL(ttl, captureTime, clock);
                     Set<String> gaugeNames = needsRollup.getKeys();
-                    List<CompletableFuture<?>> futures = new ArrayList<>();
-                    for (String gaugeName : gaugeNames) {
-                        futures.add(rollupOne(rollupLevel, agentRollupId, gaugeName, from, captureTime,
-                                adjustedTTL, profile));
-                    }
-                    if (futures.isEmpty()) {
+                    if (gaugeNames.isEmpty()) {
                         // no rollups occurred, warning already logged inside rollupOne() above
                         // this can happen there is an old "needs rollup" record that was created prior to
                         // TTL was introduced in 0.9.6, and when the "last needs rollup" record wasn't
@@ -515,7 +510,10 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
                                 })
                                 .thenCompose(ignored -> apply(indexNeedsRollup + 1));
                     }
-                    return CompletableFutures.allAsList(futures).thenCompose(ignored -> {
+                    return MoreFutures.runWithBoundedConcurrency(gaugeNames, MAX_CONCURRENT_GAUGE_ROLLUPS,
+                            gaugeName -> rollupOne(rollupLevel, agentRollupId, gaugeName, from, captureTime,
+                                    adjustedTTL, profile))
+                            .thenCompose(ignored -> {
                         int needsRollupAdjustedTTL =
                                 Common.getNeedsRollupAdjustedTTL(adjustedTTL, rollupConfigs);
                         CompletionStage<?> starting = CompletableFuture.completedFuture(null);
