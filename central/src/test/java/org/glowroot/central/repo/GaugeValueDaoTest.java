@@ -31,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
@@ -540,8 +542,113 @@ public class GaugeValueDaoTest {
                 "insert into gauge_value_rollup_1 ")).hasSize(10);
     }
 
+    @Test
+    public void rollupFromChildrenUsesRecentWindowBetweenPeriodicFullSweepsAndResetsOnFailure()
+            throws Exception {
+        long t0 = TimeUnit.DAYS.toMillis(200);
+        AtomicLong now = new AtomicLong(t0);
+        Clock clock = new Clock() {
+            @Override
+            public long currentTimeMillis() {
+                return now.get();
+            }
+        };
+        TestContext ctx = createContext(
+                "gauge_needs_rollup_from_child",
+                Collections.emptyList(),
+                clock);
+
+        AsyncResultSet emptyResults = resultSet(Collections.emptyList());
+        AtomicReference<List<Row>> fromChildRows = new AtomicReference<>(Collections.emptyList());
+        when(ctx.session.readAsync(any(BoundStatement.class), eq(CassandraProfile.rollup)))
+                .thenAnswer(invocation -> {
+                    String sql = ctx.sql(invocation.getArgument(0));
+                    if (sql.contains("from gauge_needs_rollup_from_child ")) {
+                        return CompletableFuture.completedFuture(resultSet(fromChildRows.get()));
+                    }
+                    return CompletableFuture.completedFuture(emptyResults);
+                });
+        when(ctx.session.readAsyncWarnIfNoRows(any(BoundStatement.class),
+                eq(CassandraProfile.rollup), anyString(), any(), any(), anyLong(), eq(1)))
+                .thenReturn(CompletableFuture.failedFuture(
+                        new RuntimeException("simulated gauge read failure")));
+
+        String fromChildPrefix =
+                "select capture_time, uniqueness, child_agent_rollup, gauge_names from "
+                        + "gauge_needs_rollup_from_child where agent_rollup = ? and "
+                        + "capture_time > ?";
+
+        // Call 1 (t0): initial full sweep scans 2 days
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t0 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 2 (t0 + 1m): recent window scans 10 minutes
+        long t1 = t0 + TimeUnit.MINUTES.toMillis(1);
+        now.set(t1);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t1 - TimeUnit.MINUTES.toMillis(10)));
+
+        // Call 3 (t0 + 2m): recent window encounters a failure -> resets window
+        long t2 = t0 + TimeUnit.MINUTES.toMillis(2);
+        now.set(t2);
+        fromChildRows.set(List.of(mockNeedsRollupFromChildRow(t2 - TimeUnit.MINUTES.toMillis(1),
+                Uuids.timeBased(), "parent::child1", Set.of("gauge1"))));
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t2 - TimeUnit.MINUTES.toMillis(10)));
+
+        // Call 4 (t0 + 3m): immediately runs a full sweep after failure
+        long t3 = t0 + TimeUnit.MINUTES.toMillis(3);
+        now.set(t3);
+        fromChildRows.set(Collections.emptyList());
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t3 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 5 (t0 + 4m): back to recent window
+        long t4 = t0 + TimeUnit.MINUTES.toMillis(4);
+        now.set(t4);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t4 - TimeUnit.MINUTES.toMillis(10)));
+
+        // Call 6 (t0 + 18m): 15 minutes after Call 4 -> periodic full sweep
+        long t18 = t0 + TimeUnit.MINUTES.toMillis(18);
+        now.set(t18);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t18 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 7 (t0 + 19m): truncateAll resets window -> immediate full sweep
+        ctx.dao.truncateAll();
+        long t19 = t0 + TimeUnit.MINUTES.toMillis(19);
+        now.set(t19);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t19 - TimeUnit.DAYS.toMillis(2)));
+    }
+
+    private static BoundStatement latestStatement(List<BoundStatement> statements, TestContext ctx,
+            String sqlPrefix) {
+        List<BoundStatement> matching = findStatements(statements, ctx, sqlPrefix);
+        assertThat(matching).isNotEmpty();
+        return matching.get(matching.size() - 1);
+    }
+
     private static TestContext createContext(String needsRollupTableFragment,
             List<Row> needsRollupRows) throws Exception {
+        return createContext(needsRollupTableFragment, needsRollupRows, new Clock() {
+            @Override
+            public long currentTimeMillis() {
+                return 1_000_000L;
+            }
+        });
+    }
+
+    private static TestContext createContext(String needsRollupTableFragment,
+            List<Row> needsRollupRows, Clock clock) throws Exception {
         Session session = mock(Session.class);
         ConfigRepositoryImpl configRepository = mock(ConfigRepositoryImpl.class);
         when(configRepository.getRollupConfigs())
@@ -587,13 +694,6 @@ public class GaugeValueDaoTest {
 
         when(session.writeAsync(any(BoundStatement.class), eq(CassandraProfile.rollup)))
                 .thenAnswer(ignored -> CompletableFuture.completedFuture(emptyResults));
-
-        Clock clock = new Clock() {
-            @Override
-            public long currentTimeMillis() {
-                return 1_000_000L;
-            }
-        };
 
         GaugeValueDaoImpl dao = new GaugeValueDaoImpl(session, configRepository, clusterManager,
                 MoreExecutors.newDirectExecutorService(), 0, clock);

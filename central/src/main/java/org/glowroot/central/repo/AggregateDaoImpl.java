@@ -231,6 +231,9 @@ public class AggregateDaoImpl implements AggregateDao {
     // duplicate entries
     private final ConcurrentMap<NeedsRollupKey, ImmutableSet<String>> needsRollupCache1;
 
+    private final Common.NeedsRollupFromChildWindow needsRollupFromChildWindow =
+            new Common.NeedsRollupFromChildWindow();
+
     private final ImmutableList<Table> allTables;
 
     AggregateDaoImpl(Session session, ActiveAgentDao activeAgentDao,
@@ -1000,14 +1003,21 @@ public class AggregateDaoImpl implements AggregateDao {
         }
         session.updateSchemaWithRetry("truncate aggregate_needs_rollup_from_child");
         needsRollupCache1.clear();
+        needsRollupFromChildWindow.clear();
     }
 
     private CompletionStage<?> rollupFromChildren(String agentRollupId, String agentRollupIdForMeta,
                                                   @Nullable String parentAgentRollupId, TTL ttl,
                                                   AtomicReference<@Nullable Throwable> parentRollupFailure) {
         final int rollupLevel = 0;
+        long sweepStartMillis = clock.currentTimeMillis();
+        boolean fullSweep =
+                needsRollupFromChildWindow.shouldRunFullSweep(agentRollupId, sweepStartMillis);
+        Instant lowerBound = needsRollupFromChildWindow.getLowerBound(sweepStartMillis,
+                ttl.generalTTL(), fullSweep);
+        AtomicBoolean hadFailure = new AtomicBoolean();
         return Common.getNeedsRollupFromChildrenList(agentRollupId, readNeedsRollupFromChild,
-                session, clock, rollup, ttl.generalTTL())
+                session, rollup, lowerBound)
                 .thenCompose(needsRollupFromChildrenList -> {
 
                     List<RollupConfig> rollupConfigs = configRepository.getRollupConfigs();
@@ -1056,6 +1066,7 @@ public class AggregateDaoImpl implements AggregateDao {
                                 });
                             }).exceptionally(t -> {
                                 logger.error("{} - {}", agentRollupId, t.getMessage(), t);
+                                hadFailure.set(true);
                                 if (parentAgentRollupId != null) {
                                     parentRollupFailure.compareAndSet(null,
                                             MoreFutures.unwrapCompletionException(t));
@@ -1066,6 +1077,13 @@ public class AggregateDaoImpl implements AggregateDao {
                     };
 
                     return lambda.apply(0);
+                }).whenComplete((ignored, throwable) -> {
+                    if (throwable != null || hadFailure.get()) {
+                        needsRollupFromChildWindow.recordFailure(agentRollupId);
+                    } else if (fullSweep) {
+                        needsRollupFromChildWindow.recordFullSweepSuccess(agentRollupId,
+                                sweepStartMillis);
+                    }
                 });
     }
 

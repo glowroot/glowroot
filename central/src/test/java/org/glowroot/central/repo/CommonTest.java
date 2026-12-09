@@ -54,6 +54,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -379,6 +380,61 @@ public class CommonTest {
         Common.getNeedsRollupList("agent1", 1, 300_000L, List.of(readNeedsRollup1), session, clock,
                 CassandraProfile.rollup, 100_000).toCompletableFuture().get();
         verify(clampedBS).setInstant(1, Instant.EPOCH);
+    }
+
+    @Test
+    public void needsRollupFromChildWindowAlternatesRecentWindowAndPeriodicFullSweeps() {
+        Common.NeedsRollupFromChildWindow window = new Common.NeedsRollupFromChildWindow();
+        long t0 = TimeUnit.DAYS.toMillis(200);
+        int twoDaysSeconds = (int) TimeUnit.DAYS.toSeconds(2);
+
+        // Initial run triggers a full sweep bounded by effectiveTTL
+        assertThat(window.shouldRunFullSweep("parent::", t0)).isTrue();
+        assertThat(window.getLowerBound(t0, twoDaysSeconds, true))
+                .isEqualTo(Instant.ofEpochMilli(t0 - TimeUnit.DAYS.toMillis(2)));
+
+        window.recordFullSweepSuccess("parent::", t0);
+
+        // Between full sweeps, only the recent 10-minute window is scanned
+        long t1 = t0 + TimeUnit.MINUTES.toMillis(1);
+        assertThat(window.shouldRunFullSweep("parent::", t1)).isFalse();
+        assertThat(window.getLowerBound(t1, twoDaysSeconds, false))
+                .isEqualTo(Instant.ofEpochMilli(t1 - TimeUnit.MINUTES.toMillis(10)));
+
+        long t14 = t0 + TimeUnit.MINUTES.toMillis(14);
+        assertThat(window.shouldRunFullSweep("parent::", t14)).isFalse();
+        assertThat(window.getLowerBound(t14, twoDaysSeconds, false))
+                .isEqualTo(Instant.ofEpochMilli(t14 - TimeUnit.MINUTES.toMillis(10)));
+        // Even with infinite retention (0), non-full sweeps stay bounded to recent 10-minute window
+        assertThat(window.getLowerBound(t14, 0, false))
+                .isEqualTo(Instant.ofEpochMilli(t14 - TimeUnit.MINUTES.toMillis(10)));
+        // Shorter TTL (5 min) wins over 10-minute recent window
+        assertThat(window.getLowerBound(t14, 300, false))
+                .isEqualTo(Instant.ofEpochMilli(t14 - TimeUnit.MINUTES.toMillis(5)));
+
+        // At 15 minutes, a periodic full sweep runs again
+        long t15 = t0 + TimeUnit.MINUTES.toMillis(15);
+        assertThat(window.shouldRunFullSweep("parent::", t15)).isTrue();
+        assertThat(window.getLowerBound(t15, twoDaysSeconds, true))
+                .isEqualTo(Instant.ofEpochMilli(t15 - TimeUnit.DAYS.toMillis(2)));
+        window.recordFullSweepSuccess("parent::", t15);
+        assertThat(window.shouldRunFullSweep("parent::", t15 + TimeUnit.MINUTES.toMillis(1)))
+                .isFalse();
+
+        // Failure immediately resets the agent so next tick performs a full sweep
+        window.recordFailure("parent::");
+        assertThat(window.shouldRunFullSweep("parent::", t15 + TimeUnit.MINUTES.toMillis(1)))
+                .isTrue();
+
+        // Clock moving backwards triggers full sweep
+        window.recordFullSweepSuccess("parent::", t15);
+        assertThat(window.shouldRunFullSweep("parent::", t14)).isTrue();
+
+        // clear() resets all tracked agents
+        window.recordFullSweepSuccess("parent::", t15);
+        window.clear();
+        assertThat(window.shouldRunFullSweep("parent::", t15 + TimeUnit.MINUTES.toMillis(1)))
+                .isTrue();
     }
 
     private static Row mockRow(long captureTime, Set<String> keys) {

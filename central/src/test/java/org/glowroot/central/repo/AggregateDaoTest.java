@@ -31,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.BatchStatement;
@@ -678,6 +680,97 @@ public class AggregateDaoTest {
         verify(level3Read).setInstant(1, Instant.ofEpochMilli(now - TimeUnit.DAYS.toMillis(90)));
     }
 
+    @Test
+    public void rollupFromChildrenUsesRecentWindowBetweenPeriodicFullSweepsAndResetsOnFailure()
+            throws Exception {
+        long t0 = TimeUnit.DAYS.toMillis(200);
+        AtomicLong now = new AtomicLong(t0);
+        Clock clock = new Clock() {
+            @Override
+            public long currentTimeMillis() {
+                return now.get();
+            }
+        };
+        TestContext ctx = createContext(
+                "aggregate_needs_rollup_from_child",
+                Collections.emptyList(),
+                ImmutableCentralStorageConfig.builder().build(),
+                clock);
+
+        AtomicReference<List<Row>> fromChildRows = new AtomicReference<>(Collections.emptyList());
+        when(ctx.session.readAsync(any(BoundStatement.class), eq(CassandraProfile.rollup)))
+                .thenAnswer(invocation -> {
+                    String sql = ctx.sql(invocation.getArgument(0));
+                    if (sql.contains("from aggregate_needs_rollup_from_child ")) {
+                        return CompletableFuture.completedFuture(resultSet(fromChildRows.get()));
+                    }
+                    return CompletableFuture.completedFuture(ctx.emptyResults);
+                });
+        when(ctx.session.readAsyncWarnIfNoRows(any(BoundStatement.class),
+                eq(CassandraProfile.rollup), anyString(), any(), any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(
+                        new RuntimeException("simulated overall summary failure")));
+        when(ctx.session.readAsyncWarnIfNoRows(any(BoundStatement.class),
+                eq(CassandraProfile.rollup), anyString(), any(), any()))
+                .thenReturn(CompletableFuture.completedFuture(ctx.emptyResults));
+
+        String fromChildPrefix =
+                "select capture_time, uniqueness, child_agent_rollup, transaction_types from "
+                        + "aggregate_needs_rollup_from_child where agent_rollup = ? and "
+                        + "capture_time > ?";
+
+        // Call 1 (t0): initial full sweep scans 2 days
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t0 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 2 (t0 + 1m): recent window scans 10 minutes
+        long t1 = t0 + TimeUnit.MINUTES.toMillis(1);
+        now.set(t1);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t1 - TimeUnit.MINUTES.toMillis(10)));
+
+        // Call 3 (t0 + 15m): periodic full sweep scans 2 days again
+        long t15 = t0 + TimeUnit.MINUTES.toMillis(15);
+        now.set(t15);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t15 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 4 (t0 + 16m): recent window encounters a rollup failure -> resets window
+        long t16 = t0 + TimeUnit.MINUTES.toMillis(16);
+        now.set(t16);
+        fromChildRows.set(List.of(mockNeedsRollupFromChildRow(t16 - TimeUnit.MINUTES.toMillis(1),
+                Uuids.timeBased(), "parent::child1", Set.of("Web"))));
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t16 - TimeUnit.MINUTES.toMillis(10)));
+
+        // Call 5 (t0 + 17m): immediately runs a full sweep because Call 4 failed
+        long t17 = t0 + TimeUnit.MINUTES.toMillis(17);
+        now.set(t17);
+        fromChildRows.set(Collections.emptyList());
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t17 - TimeUnit.DAYS.toMillis(2)));
+
+        // Call 6 (t0 + 18m): truncateAll resets window -> immediate full sweep
+        ctx.dao.truncateAll();
+        long t18 = t0 + TimeUnit.MINUTES.toMillis(18);
+        now.set(t18);
+        ctx.dao.rollup("parent::").toCompletableFuture().get(2, TimeUnit.SECONDS);
+        verify(latestStatement(captureReadStatements(ctx.session), ctx, fromChildPrefix))
+                .setInstant(1, Instant.ofEpochMilli(t18 - TimeUnit.DAYS.toMillis(2)));
+    }
+
+    private static BoundStatement latestStatement(List<BoundStatement> statements, TestContext ctx,
+            String sqlPrefix) {
+        List<BoundStatement> matching = findStatements(statements, ctx, sqlPrefix);
+        assertThat(matching).isNotEmpty();
+        return matching.get(matching.size() - 1);
+    }
+
     private static TestContext createContext(String needsRollupTableFragment,
             List<Row> needsRollupRows) throws Exception {
         return createContext(needsRollupTableFragment, needsRollupRows,
@@ -686,6 +779,17 @@ public class AggregateDaoTest {
 
     private static TestContext createContext(String needsRollupTableFragment,
             List<Row> needsRollupRows, CentralStorageConfig storageConfig, long currentTimeMillis)
+            throws Exception {
+        return createContext(needsRollupTableFragment, needsRollupRows, storageConfig, new Clock() {
+            @Override
+            public long currentTimeMillis() {
+                return currentTimeMillis;
+            }
+        });
+    }
+
+    private static TestContext createContext(String needsRollupTableFragment,
+            List<Row> needsRollupRows, CentralStorageConfig storageConfig, Clock clock)
             throws Exception {
         Session session = mock(Session.class);
         ActiveAgentDao activeAgentDao = mock(ActiveAgentDao.class);
@@ -740,13 +844,6 @@ public class AggregateDaoTest {
                 .thenAnswer(ignored -> CompletableFuture.completedFuture(emptyResults));
         when(session.writeAsync(any(Statement.class), eq(CassandraProfile.collector)))
                 .thenAnswer(ignored -> CompletableFuture.completedFuture(emptyResults));
-
-        Clock clock = new Clock() {
-            @Override
-            public long currentTimeMillis() {
-                return currentTimeMillis;
-            }
-        };
 
         AggregateDaoImpl dao = new AggregateDaoImpl(session, activeAgentDao, transactionTypeDao,
                 fullQueryTextDao, configRepository, clusterManager, Runnable::run, 0, clock);

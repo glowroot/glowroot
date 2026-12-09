@@ -49,6 +49,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.DoubleAccumulator;
@@ -91,6 +92,9 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
     // needs rollup caches are only to reduce pressure on the needs rollup tables by reducing
     // duplicate entries
     private final ConcurrentMap<NeedsRollupKey, ImmutableSet<String>> needsRollupCache1;
+
+    private final Common.NeedsRollupFromChildWindow needsRollupFromChildWindow =
+            new Common.NeedsRollupFromChildWindow();
 
     GaugeValueDaoImpl(Session session, ConfigRepositoryImpl configRepository,
                       ClusterManager clusterManager, ExecutorService asyncExecutor,
@@ -412,8 +416,14 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
                                                   int ttl, CassandraProfile profile,
                                                   AtomicReference<@Nullable Throwable> parentRollupFailure) {
         final int rollupLevel = 1;
+        long sweepStartMillis = clock.currentTimeMillis();
+        boolean fullSweep =
+                needsRollupFromChildWindow.shouldRunFullSweep(agentRollupId, sweepStartMillis);
+        Instant lowerBound =
+                needsRollupFromChildWindow.getLowerBound(sweepStartMillis, ttl, fullSweep);
+        AtomicBoolean hadFailure = new AtomicBoolean();
         return Common.getNeedsRollupFromChildrenList(agentRollupId, readNeedsRollupFromChild,
-                session, clock, profile, ttl).thenCompose(needsRollupFromChildrenList -> {
+                session, profile, lowerBound).thenCompose(needsRollupFromChildrenList -> {
 
             List<RollupConfig> rollupConfigs = configRepository.getRollupConfigs();
             long nextRollupIntervalMillis = rollupConfigs.get(rollupLevel).intervalMillis();
@@ -454,6 +464,7 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
 
                     }).exceptionally(t -> {
                         logger.error("{} - {}", agentRollupId, t.getMessage(), t);
+                        hadFailure.set(true);
                         if (parentAgentRollupId != null) {
                             parentRollupFailure.compareAndSet(null,
                                     MoreFutures.unwrapCompletionException(t));
@@ -465,6 +476,12 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
             };
 
             return lambda.apply(0);
+        }).whenComplete((ignored, throwable) -> {
+            if (throwable != null || hadFailure.get()) {
+                needsRollupFromChildWindow.recordFailure(agentRollupId);
+            } else if (fullSweep) {
+                needsRollupFromChildWindow.recordFullSweepSuccess(agentRollupId, sweepStartMillis);
+            }
         });
     }
 
@@ -658,5 +675,6 @@ public class GaugeValueDaoImpl implements GaugeValueDao {
         gaugeNameDao.invalidateCache();
         session.updateSchemaWithRetry("truncate gauge_needs_rollup_from_child");
         needsRollupCache1.clear();
+        needsRollupFromChildWindow.clear();
     }
 }

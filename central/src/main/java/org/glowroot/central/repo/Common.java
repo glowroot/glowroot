@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 
 import com.datastax.oss.driver.api.core.cql.*;
@@ -51,6 +53,7 @@ import org.immutables.value.Value;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 class Common {
@@ -58,6 +61,12 @@ class Common {
     // stay below Cassandra's default 5 KiB batch_size_warn_threshold_in_kb
     @VisibleForTesting
     static final int MAX_SINGLE_PARTITION_BATCH_BYTES = 4096;
+
+    @VisibleForTesting
+    static final long FROM_CHILD_RECENT_WINDOW_MILLIS = MINUTES.toMillis(10);
+
+    @VisibleForTesting
+    static final long FROM_CHILD_FULL_SWEEP_INTERVAL_MILLIS = MINUTES.toMillis(15);
 
     private Common() {}
 
@@ -161,9 +170,17 @@ class Common {
             String agentRollupId,
             PreparedStatement readNeedsRollupFromChild, Session session, Clock clock,
             CassandraProfile profile, int effectiveTTL) {
+        return getNeedsRollupFromChildrenList(agentRollupId, readNeedsRollupFromChild, session,
+                profile, getCaptureTimeLowerBound(clock.currentTimeMillis(), effectiveTTL));
+    }
+
+    static CompletionStage<List<NeedsRollupFromChildren>> getNeedsRollupFromChildrenList(
+            String agentRollupId,
+            PreparedStatement readNeedsRollupFromChild, Session session, CassandraProfile profile,
+            Instant captureTimeLowerBound) {
         BoundStatement boundStatement = readNeedsRollupFromChild.bind()
                 .setString(0, agentRollupId)
-                .setInstant(1, getCaptureTimeLowerBound(clock.currentTimeMillis(), effectiveTTL));
+                .setInstant(1, captureTimeLowerBound);
         Map<Long, NeedsRollupFromChildren> needsRollupFromChildrenMap = new LinkedHashMap<>();
         Function<AsyncResultSet, CompletableFuture<Map<Long, NeedsRollupFromChildren>>> compute = new Function<AsyncResultSet, CompletableFuture<Map<Long, NeedsRollupFromChildren>>>() {
             @Override
@@ -307,6 +324,42 @@ class Common {
             futures.add(session.writeAsync(statement, profile).toCompletableFuture());
             currentChunk.clear();
             currentChunkBytes = partitionKeyBytes;
+        }
+    }
+
+    static class NeedsRollupFromChildWindow {
+
+        private final ConcurrentMap<String, Long> lastFullSweepTimeMillisByAgent =
+                new ConcurrentHashMap<>();
+
+        boolean shouldRunFullSweep(String agentRollupId, long currentTimeMillis) {
+            Long lastFullSweepMillis = lastFullSweepTimeMillisByAgent.get(agentRollupId);
+            return lastFullSweepMillis == null
+                    || currentTimeMillis < lastFullSweepMillis
+                    || currentTimeMillis - lastFullSweepMillis >= FROM_CHILD_FULL_SWEEP_INTERVAL_MILLIS;
+        }
+
+        Instant getLowerBound(long currentTimeMillis, int effectiveTTL, boolean fullSweep) {
+            Instant fullLowerBound = getCaptureTimeLowerBound(currentTimeMillis, effectiveTTL);
+            if (fullSweep) {
+                return fullLowerBound;
+            }
+            long recentLowerBoundMillis = Math.max(0L,
+                    currentTimeMillis - FROM_CHILD_RECENT_WINDOW_MILLIS);
+            return Instant.ofEpochMilli(
+                    Math.max(fullLowerBound.toEpochMilli(), recentLowerBoundMillis));
+        }
+
+        void recordFullSweepSuccess(String agentRollupId, long sweepStartMillis) {
+            lastFullSweepTimeMillisByAgent.put(agentRollupId, sweepStartMillis);
+        }
+
+        void recordFailure(String agentRollupId) {
+            lastFullSweepTimeMillisByAgent.remove(agentRollupId);
+        }
+
+        void clear() {
+            lastFullSweepTimeMillisByAgent.clear();
         }
     }
 
