@@ -84,12 +84,14 @@ public class CentralRepoModule {
         roleDao = new RoleDao(session, clusterManager);
         configRepository = new ConfigRepositoryImpl(centralConfigDao, agentConfigDao, userDao,
                 roleDao, cassandraSymmetricEncryptionKey);
-        alertingDisabledDao = new AlertingDisabledDao(session, clock);
+        alertingDisabledDao = new AlertingDisabledDao(session, clusterManager, asyncExecutor,
+                targetMaxActiveAgentsInPast7Days, clock);
         rollupLevelService = new RollupLevelService(configRepository, clock);
         activeAgentDao = new ActiveAgentDao(session, agentDisplayDao, agentConfigDao,
                 configRepository, rollupLevelService, clock);
-        environmentDao = new EnvironmentDao(session);
-        heartbeatDao = new HeartbeatDao(session, clock);
+        environmentDao = new EnvironmentDao(session, clusterManager, asyncExecutor,
+                targetMaxActiveAgentsInPast7Days);
+        heartbeatDao = new HeartbeatDao(session, agentConfigDao, clock);
         incidentDao = new IncidentDao(session, clock);
         transactionTypeDao = new TransactionTypeDao(session, configRepository, clusterManager,
                 targetMaxCentralUiUsers);

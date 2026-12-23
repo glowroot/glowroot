@@ -15,7 +15,9 @@
  */
 package org.glowroot.central;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
+import com.google.common.base.Ticker;
 import org.glowroot.agent.api.Instrumentation;
 import org.glowroot.agent.api.Instrumentation.AlreadyInTransactionBehavior;
 import org.glowroot.central.repo.AlertingDisabledDao;
@@ -31,12 +33,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Predicate;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -53,18 +55,27 @@ class CentralAlertingService {
 
     private final ExecutorService workerExecutor;
 
-    private final Stopwatch stopwatch = Stopwatch.createStarted();
+    private final Stopwatch stopwatch;
 
     private volatile boolean closed;
 
     CentralAlertingService(ConfigRepositoryImpl configRepository, AlertingService alertingService,
                            HeartbeatAlertingService heartbeatAlertingService,
                            AlertingDisabledDao alertingDisabledDao, Clock clock) {
+        this(configRepository, alertingService, heartbeatAlertingService, alertingDisabledDao,
+                clock, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    CentralAlertingService(ConfigRepositoryImpl configRepository, AlertingService alertingService,
+                           HeartbeatAlertingService heartbeatAlertingService,
+                           AlertingDisabledDao alertingDisabledDao, Clock clock, Ticker ticker) {
         this.configRepository = configRepository;
         this.alertingService = alertingService;
         this.heartbeatAlertingService = heartbeatAlertingService;
         this.alertingDisabledDao = alertingDisabledDao;
         this.clock = clock;
+        this.stopwatch = Stopwatch.createStarted(ticker);
         workerExecutor = MoreExecutors2.newCachedThreadPool("Alert-Async-Worker-%d");
     }
 
@@ -87,64 +98,15 @@ class CentralAlertingService {
     }
 
     CompletionStage<?> checkAggregateAlertsAsync(String agentId, String agentDisplay, long endTime, CassandraProfile profile) {
-
-        return isCurrentlyDisabled(agentId, profile).thenCompose(disabled -> {
-            if (disabled) {
-                return CompletableFuture.completedFuture(Collections.<AlertConfig>emptyList());
-            }
-            return configRepository.getAlertConfigsNonBlocking(agentId);
-        }).thenCompose((alertConfigs) -> {
-            List<AlertConfig> aggregateAlertConfigs = new ArrayList<>();
-            for (AlertConfig alertConfig : alertConfigs) {
-                if (isAggregateCondition(alertConfig.getCondition())) {
-                    aggregateAlertConfigs.add(alertConfig);
-                }
-            }
-            if (!aggregateAlertConfigs.isEmpty()) {
-                return checkAlertsAsync(agentId, agentDisplay, endTime, aggregateAlertConfigs, profile);
-            }
-            return CompletableFuture.completedFuture(null);
-        }).exceptionally(throwable -> {
-            Throwable cause = throwable instanceof CompletionException ? throwable.getCause() : throwable;
-            if (cause instanceof AgentConfigNotFoundException) {
-                // be lenient if agent_config table is messed up
-                logger.debug(cause.getMessage(), cause);
-                return null;
-            }
-            logger.error("{} - {}", agentId, throwable.getMessage(), throwable);
-            return null;
-        });
+        return checkFilteredAlertsAsync(agentId, agentDisplay, endTime,
+                CentralAlertingService::isAggregateCondition, profile);
     }
 
     CompletionStage<?> checkGaugeAndHeartbeatAlertsAsync(String agentId, String agentDisplay, long endTime, CassandraProfile profile) {
-        return isCurrentlyDisabled(agentId, profile).thenCompose(disabled -> {
-            if (disabled) {
-                return CompletableFuture.completedFuture(Collections.<AlertConfig>emptyList());
-            }
-            return configRepository.getAlertConfigsNonBlocking(agentId);
-        }).thenCompose((alertConfigs) -> {
-            List<AlertConfig> gaugeAndHeartbeatAlertConfigs = new ArrayList<>();
-            for (AlertConfig alertConfig : alertConfigs) {
-                AlertCondition condition = alertConfig.getCondition();
-                if (isGaugeCondition(condition)
-                        || condition.getValCase() == AlertCondition.ValCase.HEARTBEAT_CONDITION) {
-                    gaugeAndHeartbeatAlertConfigs.add(alertConfig);
-                }
-            }
-            if (!gaugeAndHeartbeatAlertConfigs.isEmpty()) {
-                return checkAlertsAsync(agentId, agentDisplay, endTime, gaugeAndHeartbeatAlertConfigs, profile);
-            }
-            return CompletableFuture.completedFuture(null);
-        }).exceptionally(throwable -> {
-            Throwable cause = throwable instanceof CompletionException ? throwable.getCause() : throwable;
-            if (cause instanceof AgentConfigNotFoundException) {
-                // be lenient if agent_config table is messed up
-                logger.debug(cause.getMessage(), cause);
-                return null;
-            }
-            logger.error("{} - {}", agentId, throwable.getMessage(), throwable);
-            return null;
-        });
+        return checkFilteredAlertsAsync(agentId, agentDisplay, endTime,
+                condition -> isGaugeCondition(condition)
+                        || condition.getValCase() == AlertCondition.ValCase.HEARTBEAT_CONDITION,
+                profile);
     }
 
     @Instrumentation.Transaction(transactionType = "Background", transactionName = "Check alert",
@@ -152,36 +114,44 @@ class CentralAlertingService {
             alreadyInTransactionBehavior = AlreadyInTransactionBehavior.CAPTURE_NEW_TRANSACTION)
     CompletionStage<?> checkAggregateAndGaugeAndHeartbeatAlertsAsync(String agentRollupId,
                                                                      String agentRollupDisplay, long endTime, CassandraProfile profile) {
+        return checkFilteredAlertsAsync(agentRollupId, agentRollupDisplay, endTime,
+                condition -> condition.getValCase() == AlertCondition.ValCase.METRIC_CONDITION
+                        || condition.getValCase() == AlertCondition.ValCase.HEARTBEAT_CONDITION,
+                profile);
+    }
 
-        return isCurrentlyDisabled(agentRollupId, profile).thenCompose(disabled -> {
-            if (disabled) {
-                return CompletableFuture.completedFuture(Collections.<AlertConfig>emptyList());
-            }
-            return configRepository.getAlertConfigsNonBlocking(agentRollupId);
-        }).thenCompose((alertConfigs) -> {
-            List<AlertConfig> aggregateAndGaugeAndHeartbeatAlertConfigs = new ArrayList<>();
-            for (AlertConfig alertConfig : alertConfigs) {
-                AlertCondition condition = alertConfig.getCondition();
-                if (condition.getValCase() == AlertCondition.ValCase.METRIC_CONDITION
-                        || condition.getValCase() == AlertCondition.ValCase.HEARTBEAT_CONDITION) {
-                    aggregateAndGaugeAndHeartbeatAlertConfigs.add(alertConfig);
-                }
-            }
-            if (!aggregateAndGaugeAndHeartbeatAlertConfigs.isEmpty()) {
-                return checkAlertsAsync(agentRollupId, agentRollupDisplay, endTime,
-                        aggregateAndGaugeAndHeartbeatAlertConfigs, profile);
-            }
-            return CompletableFuture.completedFuture(null);
-        }).exceptionally(throwable -> {
-            Throwable cause = throwable instanceof CompletionException ? throwable.getCause() : throwable;
-            if (cause instanceof AgentConfigNotFoundException) {
-                // be lenient if agent_config table is messed up
-                logger.debug(cause.getMessage(), cause);
-                return null;
-            }
-            logger.error("{} - {}", agentRollupId, throwable.getMessage(), throwable);
-            return null;
-        });
+    private CompletionStage<?> checkFilteredAlertsAsync(String agentRollupId,
+                                                        String agentRollupDisplay, long endTime,
+                                                        Predicate<AlertCondition> conditionPredicate,
+                                                        CassandraProfile profile) {
+        return configRepository.getAlertConfigsNonBlocking(agentRollupId)
+                .thenCompose(alertConfigs -> {
+                    List<AlertConfig> matchingAlertConfigs = new ArrayList<>();
+                    for (AlertConfig alertConfig : alertConfigs) {
+                        if (conditionPredicate.test(alertConfig.getCondition())) {
+                            matchingAlertConfigs.add(alertConfig);
+                        }
+                    }
+                    if (matchingAlertConfigs.isEmpty()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    return isCurrentlyDisabled(agentRollupId, profile).thenCompose(disabled -> {
+                        if (disabled) {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                        return checkAlertsAsync(agentRollupId, agentRollupDisplay, endTime,
+                                matchingAlertConfigs, profile);
+                    });
+                }).exceptionally(throwable -> {
+                    Throwable cause = throwable instanceof CompletionException ? throwable.getCause() : throwable;
+                    if (cause instanceof AgentConfigNotFoundException) {
+                        // be lenient if agent_config table is messed up
+                        logger.debug(cause.getMessage(), cause);
+                        return null;
+                    }
+                    logger.error("{} - {}", agentRollupId, throwable.getMessage(), throwable);
+                    return null;
+                });
     }
 
     private CompletionStage<Boolean> isCurrentlyDisabled(String agentRollupId, CassandraProfile profile) {
@@ -225,7 +195,8 @@ class CentralAlertingService {
                         // +/- 20% jitter (see io.grpc.internal.ExponentialBackoffPolicy) but better to
                         // give a bit extra (4 minutes above) to avoid false heartbeat alert
                         return heartbeatAlertingService.checkHeartbeatAlert(agentRollupId, agentDisplay,
-                                alertConfig, alertCondition.getHeartbeatCondition(), endTime, profile).thenAccept(ig -> {});
+                                alertConfig, alertCondition.getHeartbeatCondition(),
+                                clock.currentTimeMillis(), profile).thenAccept(ig -> {});
                     }
                     break;
                 default:

@@ -16,14 +16,19 @@
 package org.glowroot.central.repo;
 
 import java.nio.ByteBuffer;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
 
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.InvalidProtocolBufferException;
-import org.checkerframework.checker.nullness.qual.Nullable;
 
+import org.glowroot.central.util.AsyncCache;
+import org.glowroot.central.util.ClusterManager;
 import org.glowroot.central.util.Session;
 import org.glowroot.common2.repo.CassandraProfile;
 import org.glowroot.common2.repo.EnvironmentRepository;
@@ -35,18 +40,30 @@ import static com.google.common.base.Preconditions.checkNotNull;
 public class EnvironmentDao implements EnvironmentRepository {
 
     private final Session session;
+    private final Executor asyncExecutor;
 
     private final PreparedStatement insertPS;
     private final PreparedStatement readPS;
 
+    private final AsyncCache<String, Optional<Environment>> environmentCache;
+
     EnvironmentDao(Session session) throws Exception {
+        this(session, ClusterManager.create(), MoreExecutors.directExecutor(), 1000);
+    }
+
+    EnvironmentDao(Session session, ClusterManager clusterManager, Executor asyncExecutor,
+            int targetMaxActiveAgentsInPast7Days) throws Exception {
         this.session = session;
+        this.asyncExecutor = asyncExecutor;
 
         session.createTableWithLCS("create table if not exists environment (agent_id varchar,"
                 + " environment blob, primary key (agent_id))");
 
         insertPS = session.prepare("insert into environment (agent_id, environment) values (?, ?)");
         readPS = session.prepare("select environment from environment where agent_id = ?");
+
+        environmentCache = clusterManager.createPerAgentAsyncCache("environmentCache",
+                targetMaxActiveAgentsInPast7Days, new EnvironmentCacheLoader());
     }
 
     public CompletionStage<?> store(String agentId, Environment environment) {
@@ -54,23 +71,34 @@ public class EnvironmentDao implements EnvironmentRepository {
         BoundStatement boundStatement = insertPS.bind()
             .setString(i++, agentId)
             .setByteBuffer(i++, ByteBuffer.wrap(environment.toByteArray()));
-        return session.writeAsync(boundStatement, CassandraProfile.collector);
+        return session.writeAsync(boundStatement, CassandraProfile.collector)
+                .thenRun(() -> environmentCache.invalidate(agentId));
     }
 
     @Override
     public CompletionStage<Environment> read(String agentId, CassandraProfile profile) {
-        BoundStatement boundStatement = readPS.bind()
-            .setString(0, agentId);
-        return session.readAsync(boundStatement, profile).thenApply(results  -> {
-            Row row = results.one();
-            if (row == null) {
-                return null;
-            }
-            try {
-                return Environment.parseFrom(checkNotNull(row.getByteBuffer(0)));
-            } catch (InvalidProtocolBufferException e) {
-                throw new RuntimeException(e);
-            }
-        });
+        return environmentCache.get(agentId).thenApply(optional -> optional.orElse(null));
+    }
+
+    private class EnvironmentCacheLoader implements AsyncCache.AsyncCacheLoader<String, Optional<Environment>> {
+        @Override
+        public CompletableFuture<Optional<Environment>> load(String agentId) {
+            BoundStatement boundStatement = readPS.bind()
+                    .setString(0, agentId);
+            return session.readAsync(boundStatement, CassandraProfile.collector)
+                    .thenApplyAsync(results -> {
+                        Row row = results.one();
+                        if (row == null) {
+                            return Optional.<Environment>empty();
+                        }
+                        try {
+                            return Optional.of(
+                                    Environment.parseFrom(checkNotNull(row.getByteBuffer(0))));
+                        } catch (InvalidProtocolBufferException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }, asyncExecutor)
+                    .toCompletableFuture();
+        }
     }
 }

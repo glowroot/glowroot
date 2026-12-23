@@ -255,10 +255,9 @@ class CollectorServiceImpl extends CollectorServiceGrpc.CollectorServiceImplBase
                                 .setNextDelayMillis(getNextDelayMillis())
                                 .build());
                         responseObserver.onCompleted();
-                        // check alerts separately, errors only logged
+                        // check alerts separately, errors only logged; deleted alerts are resolved
+                        // once per minute by RollupService via checkForAllDeletedAlerts
                         agentDisplayDao.readFullDisplay(postV09AgentId).thenCompose(agentDisplay -> {
-                            return centralAlertingService.checkForDeletedAlerts(postV09AgentId, CassandraProfile.collector).thenApply(v -> agentDisplay);
-                        }).thenCompose(agentDisplay -> {
                             return centralAlertingService.checkAggregateAlertsAsync(postV09AgentId, agentDisplay,
                                     captureTime, CassandraProfile.collector);
                         }).exceptionally(t2 -> {
@@ -293,12 +292,11 @@ class CollectorServiceImpl extends CollectorServiceGrpc.CollectorServiceImplBase
             }
             final long finalMaxCaptureTime = maxCaptureTime;
             return heartbeatDao.store(postV09AgentId).thenCompose(ignored -> {
-                // check alerts separately, errors only logged
+                // check alerts separately, errors only logged; deleted alerts are resolved once
+                // per minute by RollupService via checkForAllDeletedAlerts
                 agentDisplayDao.readFullDisplay(postV09AgentId).thenCompose(agentDisplay -> {
-                    return centralAlertingService.checkForDeletedAlerts(postV09AgentId, CassandraProfile.collector).thenCompose(v -> {
-                        return centralAlertingService.checkGaugeAndHeartbeatAlertsAsync(postV09AgentId, agentDisplay,
-                                finalMaxCaptureTime, CassandraProfile.collector);
-                    });
+                    return centralAlertingService.checkGaugeAndHeartbeatAlertsAsync(postV09AgentId, agentDisplay,
+                            finalMaxCaptureTime, CassandraProfile.collector);
                 }).exceptionally(t -> {
                     logger.error("{} - {}", postV09AgentId, t.getMessage(), t);
                     return null;
