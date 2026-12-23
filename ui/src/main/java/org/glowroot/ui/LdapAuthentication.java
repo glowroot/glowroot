@@ -30,6 +30,8 @@ import javax.naming.ldap.LdapContext;
 import com.google.common.collect.Sets;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.immutables.value.Value;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.glowroot.agent.api.Instrumentation;
 import org.glowroot.common2.config.LdapConfig;
@@ -39,6 +41,8 @@ import org.glowroot.common2.repo.util.LazySecretKey;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 class LdapAuthentication {
+
+    private static final Logger logger = LoggerFactory.getLogger(LdapAuthentication.class);
 
     static Set<String> getGlowrootRoles(Set<String> ldapGroupDns, LdapConfig ldapConfig) {
         Set<String> glowrootRoles = Sets.newHashSet();
@@ -57,6 +61,13 @@ class LdapAuthentication {
     static Set<String> authenticateAndGetLdapGroupDns(String username, String password,
             LdapConfig ldapConfig, @Nullable String passwordOverride, LazySecretKey lazySecretKey)
             throws Exception {
+        if (username.isEmpty()) {
+            throw new AuthenticationException("Username cannot be empty");
+        }
+        if (password.isEmpty()) {
+            // RFC 4513 section 5.1.2: reject empty passwords to prevent unauthenticated bind
+            throw new AuthenticationException("Password cannot be empty");
+        }
         String systemUsername = ldapConfig.username();
         String systemPassword = getPassword(ldapConfig, passwordOverride, lazySecretKey);
         LdapContext ldapContext;
@@ -65,20 +76,33 @@ class LdapAuthentication {
         } catch (NamingException e) {
             throw new AuthenticationException("System LDAP authentication failed", e);
         }
-        String userDn;
         try {
-            userDn = getUserDn(ldapContext, username, ldapConfig);
-        } catch (NamingException e) {
-            throw new AuthenticationException(e);
+            String userDn;
+            try {
+                userDn = getUserDn(ldapContext, username, ldapConfig);
+            } catch (NamingException e) {
+                throw new AuthenticationException(e);
+            }
+            if (userDn == null) {
+                throw new AuthenticationException("User not found: " + username);
+            }
+            try {
+                LdapContext userContext = createLdapContext(userDn, password, ldapConfig);
+                closeQuietly(userContext);
+                return getGroupDnsForUserDn(ldapContext, userDn, ldapConfig);
+            } catch (NamingException e) {
+                throw new AuthenticationException(e);
+            }
+        } finally {
+            closeQuietly(ldapContext);
         }
-        if (userDn == null) {
-            throw new AuthenticationException("User not found: " + username);
-        }
+    }
+
+    private static void closeQuietly(LdapContext context) {
         try {
-            createLdapContext(userDn, password, ldapConfig);
-            return getGroupDnsForUserDn(ldapContext, userDn, ldapConfig);
+            context.close();
         } catch (NamingException e) {
-            throw new AuthenticationException(e);
+            logger.debug(e.getMessage(), e);
         }
     }
 
