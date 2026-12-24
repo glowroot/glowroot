@@ -8,10 +8,11 @@ test.describe('Phase B UI & API parity', () => {
       '/modern/admin/storage',
       '/modern/admin/smtp',
       '/modern/admin/http-proxy',
-      '/modern/admin/ldap',
-      '/modern/admin/pager-duty',
-      '/modern/admin/slack',
-      '/modern/admin/healthchecks-io',
+      '/modern/admin/integration-list',
+      '/modern/admin/integration/ldap',
+      '/modern/admin/integration/pager-duty',
+      '/modern/admin/integration/slack',
+      '/modern/admin/integration/healthchecks-io',
       '/modern/admin/user-list',
       '/modern/admin/role-list',
       '/modern/admin/json',
@@ -100,6 +101,11 @@ test.describe('Phase B UI & API parity', () => {
     await page.goto('/modern/config/instrumentation?new', { waitUntil: 'networkidle' })
     await page.locator('select:has(option[value="trace-entry"])').selectOption('trace-entry')
     await expect(page.locator('main')).toContainText(/Optional transaction overrides/i)
+
+    // Config synthetic monitor ?new has no initial GET; smoke that the form leaves Loading...
+    await page.goto('/modern/config/synthetic-monitor?new', { waitUntil: 'networkidle' })
+    await expect(page.locator('main')).not.toHaveText(/^\s*Loading\.\.\.\s*$/)
+    await expect(page.locator('main')).toContainText(/Synthetic monitor|Ping|Java/i)
 
     expect(pageErrors).toEqual([])
   })
