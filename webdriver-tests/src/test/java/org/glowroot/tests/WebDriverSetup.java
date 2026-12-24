@@ -74,6 +74,11 @@ public class WebDriverSetup {
     protected static final boolean useCentral = true;
             //Boolean.getBoolean("glowroot.internal.webdriver.useCentral");
 
+    // When true, classic App.open paths are prefixed with /modern (React UI).
+    // ModernBasicSmokeIT always targets /modern regardless of this flag.
+    protected static final boolean useModern =
+            Boolean.getBoolean("glowroot.internal.webdriver.useModern");
+
     // travis build is currently failing with jbrowser driver
     private static final boolean USE_JBROWSER_DRIVER = false;
 
